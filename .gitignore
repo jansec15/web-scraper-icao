@@ -12,3 +12,7 @@ coverage
 
 # Benchmarking
 benchmarks/graphs
+
+# Caché local
+flights.json
+flights_old.json
