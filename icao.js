@@ -1,191 +1,176 @@
-async function loadChromium() {
-    const PCR = require("puppeteer-chromium-resolver");
-    const option = {
-        revision: "", // Deja esto vacío para que PCR busque la mejor revisión
-        detectionPath: "", // Deja esto vacío para que PCR busque la mejor ruta
-        folderName: ".chromium-browser-snapshots", // Directorio para snapshots
-        defaultHosts: ["https://storage.googleapis.com", "https://npm.taobao.org/mirrors"],
-        hosts: [],
-        cacheRevisions: 2,
-        retry: 3,
-        silent: false,
-    };
+const { Mutex } = require('async-mutex');
 
-    try {
-        const stats = await PCR(option);
-        process.env['PUPPETEER_EXECUTABLE_PATH'] = stats.executablePath;
-        console.log("Ruta de Chromium:", process.env.PUPPETEER_EXECUTABLE_PATH);
-        return stats.executablePath; // Devuelve la ruta para usarla directamente
-    } catch (error) {
-        console.error("Error al cargar Chromium:", error);
-        // Aquí puedes manejar el error de forma más específica:
-        if (error.message.includes('No revision found')) {
-            console.error("No se encontró una revisión compatible de Chromium. Asegúrate de tener conexión a internet para la primera ejecución.");
-            // Aquí puedes ofrecer instrucciones al usuario o tomar una acción alternativa.
-        } else if (error.message.includes("Couldn't find expected browser")) {
-            console.error("No se pudo encontrar el navegador. Asegúrate de que el directorio '.chromium-browser-snapshots' tenga los permisos correctos.");
-        }
-        else {
-            console.error("Error desconocido al cargar Chromium");
-        }
-        return null; // Indica que no se pudo cargar Chromium
-    }
+const BASE_URL = 'https://icec.icao.int';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// Espera aleatoria entre CADA petición a ICAO (también entre consultas distintas)
+const MIN_DELAY_MS = 2000;
+const MAX_DELAY_MS = 5000;
+// Tiempo máximo de espera por petición
+const REQUEST_TIMEOUT_MS = 20000;
+
+// Solo una consulta a la vez: si llegan varias, esperan su turno (nunca en paralelo)
+const queue = new Mutex();
+let lastRequestAt = 0;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const randomDelay = () => MIN_DELAY_MS + Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS));
+
+// Garantiza una pausa desde la última petición enviada
+async function waitTurn() {
+    const wait = lastRequestAt + randomDelay() - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastRequestAt = Date.now();
 }
-async function icao(from, to) {
 
-    const executablePath = await loadChromium();
-    if (!executablePath) {
-        console.error("No se pudo iniciar Puppeteer porque no se encontró Chromium.");
-        return null;
-    }
-    const start = new Date();
-    const baseurl = "https://icec.icao.int/calculator";
-    const puppeteer = require('puppeteer');
-
-    //cargar el navegador en una variable
-    const browser = await puppeteer.launch({
-        headers: { "Accept-Encoding": "gzip,deflate,compress" },
-        //false si quiere ver el navegador, true si no quiere mostrar el navegador
-        headless: true,
-        executablePath: process.env['PUPPETEER_EXECUTABLE_PATH'],
-        args: ["--no-sandbox", '--disable-setuid-sandbox', '--use-gl=egl'],
-    }).catch(function (error) {
-        console.log(error);
+// Petición con manejo de cookies de sesión y token antiforgery
+async function request(session, path, { method = 'GET', headers = {}, body } = {}) {
+    await waitTurn();
+    const response = await fetch(BASE_URL + path, {
+        method,
+        body,
+        headers: {
+            'User-Agent': USER_AGENT,
+            'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+            ...(session.cookies.size ? { 'Cookie': [...session.cookies].map(([k, v]) => `${k}=${v}`).join('; ') } : {}),
+            ...(method === 'POST' ? {
+                'Origin': BASE_URL,
+                'Referer': `${BASE_URL}/calculator`,
+                'X-Requested-With': 'XMLHttpRequest',
+                'RequestVerificationToken': session.token,
+            } : {}),
+            ...headers,
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    // const browser = await puppeteer.launch({ headless: false });
-    try {
-        // inicia el navegador
-        const page = await browser.newPage();
 
-        //funcion para enviar la variable from al navegador
-        await page.exposeFunction("getFrom", function () {
-            return from;
-        });
-        //funcion para enviar la variable to al navegador
-        await page.exposeFunction("getTo", function () {
-            return to;
-        });
-        //permite la cargar correctamente la pagina
-        await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/61.0.3163.100 Safari/537.36');
-
-        //crea una pestaña con la url
-        await page.goto(baseurl);
-
-        await page.waitForSelector('[aria-labelledby="select2-SelectPassengerDestination1-container"]');
-        //ejecuta codigo en el navegador
-        await page.evaluate(async () => {
-            var opt1 = "#SelectPassengerDeparture";
-            var opt2 = "#SelectPassengerDestination1";
-            //cargar variable from con la funcion getFrom()
-            var frm = await getFrom();
-            // console.log("From: " + frm);
-            //input de la pagina para origen de vuelo
-            $(opt1).val(frm);
-            // $(opt2).empty();
-            //funcion de la pagina icao que actualiza el input de destino
-            // Reduce("second");
-            PassengerGetAirportsByDeparture(frm, false, "Departure");
-            const delay = ms => new Promise(res => setTimeout(res, ms));
-            await delay(500);
-            //cargar variable to con la funcion getTo()
-            var to = await getTo();
-            //actualiza inputs de la pagina
-            $(opt2).val(to);
-            PassengerGetAirportsByDeparture(to, false, "Destination1");
-            await delay(500);
-            // Reduce("second");
-            // $(opt + "frm3").val(frm);
-        }).catch(error => {
-            console.log(error);
-            return undefined;
-        });
-
-        //envia el formulario
-        await Promise.race([
-            page.click('#calculateButton'),
-            new Promise((_, reject) => {
-                setTimeout(() => {
-                    console.log("Límite de tiempo excedido")
-                    reject(new Error('Límite de tiempo excedido'));
-                }, 3000); // Tiempo límite en milisegundos (en este caso, 5 segundos)
-            })
-        ]);
-        // console.log("Formulario enviado");
-        //div que contiene los resultados
-        await page.waitForSelector('div#ResultDivPassengerEconomyMetric .body-content-result');
-        //  console.log("resultados cargados");
-        //codigo para extraer respuesta del navegador
-        const result = await page.evaluate(async () => {
-            var table = document.querySelectorAll('div#ResultDivPassengerEconomyMetric .body-content-result');
-            var result = [];
-
-            for (var i = 0; i < table.length; i++) {
-                let elementLabel = table[i].querySelectorAll(".result-item-label-layout label")
-                let elementValue = table[i].querySelectorAll(".result-item-value-layout label")
-                let fuel = "";
-                if (elementLabel && elementLabel[1].innerHTML == "Aircraft Fuel Burn/leg") {
-                    console.log(elementLabel[1].innerHTML)
-                    console.log(elementValue[1].innerHTML)
-                    fuel = elementValue[1].innerHTML;
-                    result.push(["Aircraft Fuel Burn/leg", fuel]);
-                    continue
-                }
-                // let element = table[i].querySelectorAll('label');
-                let key = elementLabel[2].innerHTML
-                let value = elementValue[2].innerHTML;
-                if (key == "" || value == "") {
-                    continue
-                }
-                result.push([key, value]);
-            }
-            return result;
-        });
-        //cierra el navegador
-        // await browser.close();
-
-        //si por alguna razon no tiene resultado
-        if (result.length == 0) {
-            return undefined;
-        }
-        // let origin = 7;
-        // let destination = 12;
-        //el valor de origen y destino, trae un label que contiene Passenger si no lo contiene es que o cambio o existe problema
-        // if (!result[origin][0].includes('Passenger CO')) {
-        //     return undefined;
-        // }
-
-        // if (!result[destination][0].includes('Passenger CO')) {
-        //     return undefined;
-        // }
-        let response = {};
-        //replace(/\D+/g, "") quita todo lo que no sea numero
-        response.main = parseFloat(result[0][1].replace(/[^0-9.]+/g, ""));
-        response.detail1 = parseFloat(result[1][1].replace(/[^0-9.]+/g, ""));
-        response.detail2 = parseFloat(result[3][1].replace(/[^0-9.]+/g, ""));
-        response.fuel1 = parseFloat(result[2][1].replace(/[^0-9.]+/g, ""));
-        response.fuel2 = parseFloat(result[4][1].replace(/[^0-9.]+/g, ""));
-        const end = new Date() - start;
-        console.log(`Tiempo de ejecución ${end} ms`);
-        // console.log(result);
-        // console.log(response)
-        return response;
-    } catch (e) {
-        console.log(e)
-        return undefined;
-    } finally {
-        if (browser) {
-            try {
-                await browser.close();
-                console.log('Navegador cerrado correctamente.');
-            } catch (closeError) {
-                console.error('Error al intentar cerrar el navegador:', closeError.message);
-            }
-        }
+    for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(';');
+        const idx = pair.indexOf('=');
+        session.cookies.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
     }
+
+    const text = await response.text();
+    if (!response.ok) {
+        throw new Error(`${method} ${path} -> HTTP ${response.status}: ${text.slice(0, 200)}`);
+    }
+    return text;
+}
+
+function decodeHtml(text) {
+    return text
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+        .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+        .trim();
+}
+
+// Nombre del aeropuerto según el select de origen de la página
+function airportName(html, code) {
+    const match = html.match(new RegExp(`<option value="${code}"[^>]*>([^<]+)</option>`));
+    return match ? decodeHtml(match[1]) : null;
+}
+
+const toNumber = value => parseFloat(String(value).replace(/[^0-9.]+/g, ''));
+
+// Extrae los pares etiqueta/valor del HTML de resultados (Economy - Metric)
+function parseResult(html) {
+    const labels = [...html.matchAll(/<label class="small-label[^"]*">([^<]*)<\/label>/g)].map(m => decodeHtml(m[1]));
+    const pairs = [];
+    for (let i = 0; i + 1 < labels.length; i += 2) {
+        pairs.push([labels[i], labels[i + 1]]);
+    }
+
+    const total = pairs.find(([key]) => key.startsWith('Total passengers') && key.endsWith('/journey'));
+    const co2Legs = pairs.filter(([key]) => key.startsWith('Passenger CO') && key.endsWith('/leg'));
+    const fuelLegs = pairs.filter(([key]) => key === 'Aircraft Fuel Burn/leg');
+
+    if (!total || co2Legs.length < 2 || fuelLegs.length < 2) {
+        return undefined;
+    }
+
+    return {
+        main: toNumber(total[1]),
+        detail1: toNumber(co2Legs[0][1]),
+        detail2: toNumber(co2Legs[1][1]),
+        fuel1: toNumber(fuelLegs[0][1]),
+        fuel2: toNumber(fuelLegs[1][1]),
+    };
+}
+
+async function runIcao(from, to) {
+    const session = { cookies: new Map(), token: null };
+
+    // 1. Cargar la calculadora: cookie de sesión + token antiforgery
+    const page = await request(session, '/calculator');
+    const tokenMatch = page.match(/name="__RequestVerificationToken" type="hidden" value="([^"]+)"/);
+    if (!tokenMatch) {
+        throw new Error('No se encontró el token de verificación en la página');
+    }
+    session.token = tokenMatch[1];
+
+    const departure = airportName(page, from);
+    const destination = airportName(page, to);
+    if (!departure || !destination) {
+        console.log(`Aeropuerto no disponible en ICAO: ${!departure ? from : to}`);
+        return undefined;
+    }
+
+    // 2. Verificar que la ruta tenga ida y vuelta
+    const roundTrip = await request(session, '/Home/IsPassengerRoundTrip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01' },
+        body: JSON.stringify({ AirportCodeDeparture: from, AirportCodeDestination: to }),
+    });
+    if (roundTrip.trim() !== '1' && roundTrip.trim() !== 'true') {
+        console.log(`${from}/${to}: la ruta no tiene ida y vuelta (respuesta: ${roundTrip.slice(0, 100)})`);
+        return undefined;
+    }
+
+    // 3. Calcular emisiones (igual que el botón "Calculate")
+    const compute = await request(session, '/Home/PassengerCompute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01' },
+        body: JSON.stringify({
+            IsRoundTrip: true,
+            CabinClass: '',
+            NumberOfPassenger: 1,
+            AirportCodeDeparture: from,
+            Departure: departure,
+            AirportCodeDestination: [to],
+            Destination: [destination],
+        }),
+    });
+    const computed = JSON.parse(compute);
+    if (!computed.resultSummary) {
+        throw new Error(`Respuesta inesperada de PassengerCompute: ${compute.slice(0, 200)}`);
+    }
+
+    // 4. Resultado Economy / Metric (el que se parseaba antes)
+    const resultHtml = await request(session, '/Home/PassengerResult', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'text/html, */*; q=0.01' },
+        body: new URLSearchParams({ cabinClass: 'Economy', indicator: 'Metric' }).toString(),
+    });
+
+    const result = parseResult(resultHtml);
+    if (!result) {
+        throw new Error('No se pudieron leer los resultados (¿cambió el HTML de ICAO?)');
+    }
+    return result;
+}
+
+// Devuelve el resultado, o null si ICAO no tiene datos para la ruta.
+// Lanza un error si la consulta falla (red, HTTP, cambio en la página).
+async function icao(from, to) {
+    return queue.runExclusive(async () => {
+        const start = Date.now();
+        const response = await runIcao(from, to);
+        console.log(`${from}/${to}: tiempo de ejecución ${Date.now() - start} ms`);
+        return response ?? null;
+    });
 }
 
 module.exports = {
     "icao": icao
 }
-const result = icao("BOG", "MDE");
-

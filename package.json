@@ -16,9 +16,7 @@
   "license": "MIT",
   "dependencies": {
     "async-mutex": "0.5.0",
-    "express": "5.2.1",
-    "puppeteer": "25.1.0",
-    "puppeteer-chromium-resolver": "25.0.0"
+    "express": "5.2.1"
   },
   "devDependencies": {
     "nodemon": "3.1.9"
