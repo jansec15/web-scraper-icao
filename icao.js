@@ -74,7 +74,7 @@ function airportName(html, code) {
 const toNumber = value => parseFloat(String(value).replace(/[^0-9.]+/g, ''));
 
 // Extrae los pares etiqueta/valor del HTML de resultados (Economy - Metric)
-function parseResult(html) {
+function parseResult(html, legs) {
     const labels = [...html.matchAll(/<label class="small-label[^"]*">([^<]*)<\/label>/g)].map(m => decodeHtml(m[1]));
     const pairs = [];
     for (let i = 0; i + 1 < labels.length; i += 2) {
@@ -85,17 +85,39 @@ function parseResult(html) {
     const co2Legs = pairs.filter(([key]) => key.startsWith('Passenger CO') && key.endsWith('/leg'));
     const fuelLegs = pairs.filter(([key]) => key === 'Aircraft Fuel Burn/leg');
 
-    if (!total || co2Legs.length < 2 || fuelLegs.length < 2) {
+    if (!total || co2Legs.length < legs || fuelLegs.length < legs) {
         return undefined;
     }
 
-    return {
+    const result = {
         main: toNumber(total[1]),
         detail1: toNumber(co2Legs[0][1]),
-        detail2: toNumber(co2Legs[1][1]),
         fuel1: toNumber(fuelLegs[0][1]),
-        fuel2: toNumber(fuelLegs[1][1]),
     };
+    if (legs === 2) {
+        result.detail2 = toNumber(co2Legs[1][1]);
+        result.fuel2 = toNumber(fuelLegs[1][1]);
+    }
+    // Todos los valores deben ser números válidos; si no, no se devuelve nada
+    if (!Object.values(result).every(Number.isFinite)) {
+        return undefined;
+    }
+    return result;
+}
+
+// Estados de una ruta
+const ROUTE = {
+    VALID: 'valida',        // existe ida y vuelta
+    ONE_WAY: 'solo_ida',    // existe solo from -> to
+    INVALID: 'invalida',    // ICAO no tiene la ruta
+};
+
+// Error de consulta; routeStatus indica si ya se sabía que la ruta era válida
+class IcaoError extends Error {
+    constructor(message, routeStatus = null) {
+        super(message);
+        this.routeStatus = routeStatus;
+    }
 }
 
 async function runIcao(from, to) {
@@ -105,34 +127,56 @@ async function runIcao(from, to) {
     const page = await request(session, '/calculator');
     const tokenMatch = page.match(/name="__RequestVerificationToken" type="hidden" value="([^"]+)"/);
     if (!tokenMatch) {
-        throw new Error('No se encontró el token de verificación en la página');
+        throw new IcaoError('No se encontró el token de verificación en la página de ICAO');
     }
     session.token = tokenMatch[1];
 
     const departure = airportName(page, from);
     const destination = airportName(page, to);
     if (!departure || !destination) {
-        console.log(`Aeropuerto no disponible en ICAO: ${!departure ? from : to}`);
-        return undefined;
+        return {
+            status: ROUTE.INVALID,
+            reason: 'aeropuerto_no_existe',
+            message: `ICAO no tiene el aeropuerto ${!departure ? from : to}`,
+        };
     }
 
-    // 2. Verificar que la ruta tenga ida y vuelta
-    const roundTrip = await request(session, '/Home/IsPassengerRoundTrip', {
+    // 2. Validar la ruta: -1 no existe, 0 solo ida, 1 ida y vuelta
+    const tripText = await request(session, '/Home/IsPassengerRoundTrip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01' },
         body: JSON.stringify({ AirportCodeDeparture: from, AirportCodeDestination: to }),
     });
-    if (roundTrip.trim() !== '1' && roundTrip.trim() !== 'true') {
-        console.log(`${from}/${to}: la ruta no tiene ida y vuelta (respuesta: ${roundTrip.slice(0, 100)})`);
-        return undefined;
+    const trip = parseInt(tripText, 10);
+    if (Number.isNaN(trip)) {
+        throw new IcaoError(`Respuesta inesperada de IsPassengerRoundTrip: ${tripText.slice(0, 100)}`);
     }
+    if (trip < 0) {
+        return {
+            status: ROUTE.INVALID,
+            reason: 'ruta_no_existe',
+            message: `ICAO no tiene vuelos entre ${from} y ${to}`,
+        };
+    }
+    const isRoundTrip = trip > 0;
+    const status = isRoundTrip ? ROUTE.VALID : ROUTE.ONE_WAY;
 
+    try {
+        const result = await computeRoute(session, from, to, departure, destination, isRoundTrip);
+        return { status, result };
+    } catch (e) {
+        // La ruta es válida pero no se pudo obtener el valor
+        throw new IcaoError(e.message, status);
+    }
+}
+
+async function computeRoute(session, from, to, departure, destination, isRoundTrip) {
     // 3. Calcular emisiones (igual que el botón "Calculate")
     const compute = await request(session, '/Home/PassengerCompute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01' },
         body: JSON.stringify({
-            IsRoundTrip: true,
+            IsRoundTrip: isRoundTrip,
             CabinClass: '',
             NumberOfPassenger: 1,
             AirportCodeDeparture: from,
@@ -153,24 +197,30 @@ async function runIcao(from, to) {
         body: new URLSearchParams({ cabinClass: 'Economy', indicator: 'Metric' }).toString(),
     });
 
-    const result = parseResult(resultHtml);
+    const result = parseResult(resultHtml, isRoundTrip ? 2 : 1);
     if (!result) {
         throw new Error('No se pudieron leer los resultados (¿cambió el HTML de ICAO?)');
     }
     return result;
 }
 
-// Devuelve el resultado, o null si ICAO no tiene datos para la ruta.
-// Lanza un error si la consulta falla (red, HTTP, cambio en la página).
+// Devuelve { status: 'valida' | 'solo_ida', result } o { status: 'invalida', reason, message }.
+// Lanza IcaoError si la consulta falla (red, HTTP, cambio en la página).
 async function icao(from, to) {
     return queue.runExclusive(async () => {
         const start = Date.now();
-        const response = await runIcao(from, to);
-        console.log(`${from}/${to}: tiempo de ejecución ${Date.now() - start} ms`);
-        return response ?? null;
+        try {
+            return await runIcao(from, to);
+        } catch (e) {
+            throw e instanceof IcaoError ? e : new IcaoError(e.message);
+        } finally {
+            console.log(`${from}/${to}: tiempo de ejecución ${Date.now() - start} ms`);
+        }
     });
 }
 
 module.exports = {
-    "icao": icao
+    icao,
+    ROUTE,
+    IcaoError,
 }
